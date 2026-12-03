@@ -3,16 +3,27 @@ import { useAuth } from '../auth/AuthContext'
 import { ChecklistField } from './ChecklistField'
 import { FotoSlot } from './FotoSlot'
 import { MultiEmailInput } from './MultiEmailInput'
+import { CasillaCorreosTruper } from './CasillaCorreosTruper'
 import { CHECKLIST_STEPS, OTROS_DATOS_GROUPS, accesoriosLabel } from '../wizard/fieldsConfig'
-import { getSignedUrl, getSignedDownloadUrl } from '../lib/storage'
-import { listTecnicos } from '../lib/servicios'
-import { TIPO_SERVICIO_LABEL, TIPO_PAQUETE_LABEL, TIPOS_PAQUETE, MODELOS_GPS, CAUSAS_REV, CAUSAS_DES, COORDINO_OPCIONES } from '../lib/estado'
+import { getSignedUrl, getSignedDownloadUrl, subirArchivo } from '../lib/storage'
+import { supabase } from '../lib/supabaseClient'
+import { firmaDesdeFoto } from '../lib/firmaImagen'
+import { buscarCorreosClientes, conCorreoInterno, listTecnicos, sinCorreosDeCliente, tieneCorreosTruper } from '../lib/servicios'
+import { listarClientesWialon } from '../lib/wialon'
+import { AutocompleteInput } from './AutocompleteInput'
+import { TIPO_SERVICIO_LABEL, TIPO_PAQUETE_LABEL, TIPOS_PAQUETE, MODELOS_GPS, modeloGpsLabel, CAUSAS_DES, causaRevDe, COORDINO_OPCIONES, llevaImeiDesinstalar } from '../lib/estado'
 import { useServicioWizard } from '../wizard/ServicioWizardContext'
 import { GenericChecklistStep } from '../wizard/steps/GenericChecklistStep'
 import { AccesoriosStep } from '../wizard/steps/AccesoriosStep'
+import { AccesoriosNuevosStep } from '../wizard/steps/AccesoriosNuevosStep'
 import { AccesoriosRevisadosStep } from '../wizard/steps/AccesoriosRevisadosStep'
 import { AccesoriosDesinstaladosStep } from '../wizard/steps/AccesoriosDesinstaladosStep'
 import { OtrosDatosStep } from '../wizard/steps/OtrosDatosStep'
+import { BotonEscanearImei } from './EscanerImei'
+import { VerificarEquipo } from './VerificarEquipo'
+import { HistorialUnidad } from './HistorialUnidad'
+import { LigaSeguimiento } from './LigaSeguimiento'
+import { notificar } from '../lib/push'
 
 const TIPO_UNIDAD_LABEL = {
   particular: 'Particular',
@@ -47,12 +58,51 @@ function DatoRow({ label, value }) {
 /** Igual que DatoRow, pero si `editable` es true se muestra como campo de
  * captura en vez de solo lectura (usado por el admin para corregir datos del
  * cliente/vehículo mientras el servicio no esté "aprobado"). */
-function DatoCampo({ label, value, editable, onChange }) {
+function DatoCampo({ label, value, editable, onChange, escanear = false }) {
   if (!editable) return <DatoRow label={label} value={value} />
+  const input = <input type="text" value={value ?? ''} onChange={(e) => onChange(e.target.value)} />
   return (
     <div className="field">
       <label>{label}</label>
-      <input type="text" value={value ?? ''} onChange={(e) => onChange(e.target.value)} />
+      {escanear ? (
+        <div className="input-con-boton">
+          {input}
+          <BotonEscanearImei onImei={onChange}>📷</BotonEscanearImei>
+        </div>
+      ) : (
+        input
+      )}
+    </div>
+  )
+}
+
+/** "Cliente" al editar: mismo autocompletado con la lista de Wialon que en
+ * Nuevo servicio. Al elegir un cliente ya conocido, si el servicio no tiene
+ * correos, llena los que ya se le conocen (onCorreos). */
+function DatoCliente({ value, editable, onChange, onCorreos, correosVacios }) {
+  const [clientes, setClientes] = useState([])
+  const [correosClientes, setCorreosClientes] = useState(new Map())
+  useEffect(() => {
+    if (!editable) return
+    listarClientesWialon().then(setClientes)
+    buscarCorreosClientes()
+      .then(setCorreosClientes)
+      .catch(() => {})
+  }, [editable])
+  if (!editable) return <DatoRow label="Cliente" value={value} />
+  return (
+    <div className="field">
+      <label htmlFor="resumen_cliente">Cliente</label>
+      <AutocompleteInput
+        id="resumen_cliente"
+        value={value ?? ''}
+        options={clientes}
+        onChange={(v) => {
+          onChange(v)
+          const conocidos = correosClientes.get(v.trim().toLowerCase())
+          if (conocidos?.length && correosVacios) onCorreos(conCorreoInterno(conocidos))
+        }}
+      />
     </div>
   )
 }
@@ -78,6 +128,9 @@ function DatoFechaHora({ label, value, editable, onChange }) {
  * value va sin acentos para calzar exacto con lo que espera OS). */
 function DatoSelect({ label, value, options, editable, onChange }) {
   const normalizadas = options.map((o) => (typeof o === 'string' ? { value: o, label: o } : o))
+  // Un valor guardado que ya no está en la lista (p. ej. una reinstalación
+  // vieja con una causa de revisión) se sigue mostrando en vez de quedar en blanco.
+  if (value && !normalizadas.some((o) => o.value === value)) normalizadas.push({ value, label: value })
   if (!editable) {
     const actual = normalizadas.find((o) => o.value === value)
     return <DatoRow label={label} value={actual ? actual.label : value} />
@@ -105,6 +158,7 @@ function DatoCorreos({ label, value, editable, onChange }) {
     <div className="field">
       <label>{label}</label>
       <MultiEmailInput value={value ?? ['']} onChange={onChange} />
+      <CasillaCorreosTruper value={value} onChange={onChange} />
     </div>
   )
 }
@@ -172,6 +226,43 @@ function DatoTipoPaquete({ tipoPaquete, tipoPaqueteOtro, editable, onChangeTipo,
           onChange={(e) => onChangeOtro(e.target.value)}
         />
       )}
+    </div>
+  )
+}
+
+/** Solo admin: sube una foto de la firma y la guarda como si se hubiera
+ * firmado con el dedo (mismo color, fondo transparente, misma proporción). */
+function SubirFotoFirma({ servicioId, quien, patchServicioLocal }) {
+  const [subiendo, setSubiendo] = useState(false)
+  const [error, setError] = useState('')
+  async function onFile(e) {
+    const file = e.target.files?.[0]
+    e.target.value = ''
+    if (!file) return
+    setError('')
+    setSubiendo(true)
+    try {
+      const blob = await firmaDesdeFoto(file)
+      const path = `servicios/${servicioId}/firma_${quien}_${Date.now()}.png`
+      await subirArchivo(path, blob)
+      const ahora = new Date().toISOString()
+      const patch = { [`firma_${quien}_storage_path`]: path, [`firma_${quien}_en`]: ahora }
+      const { error: err } = await supabase.from('servicios').update(patch).eq('id', servicioId)
+      if (err) throw err
+      patchServicioLocal(patch)
+    } catch (err) {
+      setError(err.message ?? 'No se pudo guardar la firma.')
+    } finally {
+      setSubiendo(false)
+    }
+  }
+  return (
+    <div style={{ marginTop: 8 }}>
+      <label className="btn btn-sm" style={{ cursor: 'pointer' }}>
+        {subiendo ? 'Subiendo…' : 'Subir foto de la firma'}
+        <input type="file" accept="image/*" hidden disabled={subiendo} onChange={onFile} />
+      </label>
+      {error && <p className="field-error">{error}</p>}
     </div>
   )
 }
@@ -326,8 +417,96 @@ function ChecklistEditable() {
       )}
       <div className="wizard-step-title">{accesoriosLabel(servicio)}</div>
       <AccesoriosStep />
+      <div className="wizard-step-title">Accesorios nuevos</div>
+      <AccesoriosNuevosStep />
       <OtrosDatosStep />
     </>
+  )
+}
+
+/** Último mosaico de la cuadrícula de evidencias (solo para el admin): crea
+ * un recuadro de foto con el nombre que se le escriba, sin tener que dar de
+ * alta un accesorio para que aparezca. */
+function AgregarFotoTile({ onAgregar }) {
+  const [nombre, setNombre] = useState('')
+  const [guardando, setGuardando] = useState(false)
+  const [error, setError] = useState('')
+
+  async function agregar() {
+    const etiqueta = nombre.trim()
+    if (!etiqueta || guardando) return
+    setGuardando(true)
+    setError('')
+    try {
+      await onAgregar(etiqueta)
+      setNombre('')
+    } catch (err) {
+      setError(err.message ?? 'No se pudo agregar.')
+    } finally {
+      setGuardando(false)
+    }
+  }
+
+  return (
+    <div className="foto-slot foto-slot-nueva">
+      <div className="foto-slot-media">
+        <span aria-hidden style={{ fontSize: 24, lineHeight: 1 }}>
+          ＋
+        </span>
+        <input
+          type="text"
+          value={nombre}
+          placeholder="Nombre de la foto"
+          onChange={(e) => setNombre(e.target.value)}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter') {
+              e.preventDefault()
+              agregar()
+            }
+          }}
+        />
+        <button
+          type="button"
+          className="btn btn-primary"
+          style={{ minHeight: 30, padding: '4px 12px', fontSize: '0.75rem' }}
+          disabled={!nombre.trim() || guardando}
+          onClick={agregar}
+        >
+          {guardando ? 'Agregando…' : 'Agregar'}
+        </button>
+      </div>
+      <span className="foto-slot-caption" style={error ? { color: 'var(--danger)' } : undefined}>
+        {error || 'Añadir nueva foto'}
+      </span>
+    </div>
+  )
+}
+
+/** Modelo de GPS con salida "Otro": mismo patrón que DatoTipoPaquete. */
+function DatoModeloGps({ gpsTipo, gpsTipoOtro, editable, onChangeTipo, onChangeOtro }) {
+  const label = modeloGpsLabel({ gps_tipo: gpsTipo, gps_tipo_otro: gpsTipoOtro })
+  if (!editable) return <DatoRow label="Modelo GPS" value={label} />
+  return (
+    <div className="field">
+      <label>Modelo GPS</label>
+      <select value={gpsTipo ?? ''} onChange={(e) => onChangeTipo(e.target.value)}>
+        <option value="">Selecciona…</option>
+        {MODELOS_GPS.map((m) => (
+          <option key={m} value={m}>
+            {m}
+          </option>
+        ))}
+      </select>
+      {gpsTipo === 'Otro' && (
+        <input
+          type="text"
+          placeholder="Escribe el modelo"
+          style={{ marginTop: 8 }}
+          value={gpsTipoOtro ?? ''}
+          onChange={(e) => onChangeOtro(e.target.value)}
+        />
+      )}
+    </div>
   )
 }
 
@@ -361,18 +540,23 @@ function DatoTecnico({ tecnicoId, tecnicoNombre, tecnicos, editable, onChange })
  * reporte — el técnico ya NO puede tocar sus fotos una vez finalizado.
  * `datosEditable` (solo admin, mientras el servicio no esté "aprobado")
  * permite corregir los datos del cliente y del vehículo/unidad. */
-export function ServicioResumen({ checklistEditable = false, fotosEditable = false, datosEditable = false }) {
-  const { profile } = useAuth()
+// accionesArriba: la vista admin ya trae "Probar equipo", el historial y la liga en su
+// barra de arriba (AdminServicioDetalle), así que aquí no se repiten.
+export function ServicioResumen({ checklistEditable = false, fotosEditable = false, datosEditable = false, accionesArriba = false }) {
+  const { profile, role } = useAuth()
   const esTecnico = profile?.role === 'tecnico'
   const {
     servicio,
     childData,
     accesorios,
+    accesoriosNuevos,
     accesoriosRevisados,
     accesoriosDesinstalados,
     fotos,
     updateServicioField,
     patchServicioLocal,
+    agregarFotoExtra,
+    eliminarFotoExtra,
   } = useServicioWizard()
   const [tecnicos, setTecnicos] = useState([])
   const [fotoAbierta, setFotoAbierta] = useState(null)
@@ -390,6 +574,7 @@ export function ServicioResumen({ checklistEditable = false, fotosEditable = fal
       : TIPO_UNIDAD_LABEL[servicio.tipo_unidad] ?? '—'
 
   const accesoriosMarcados = (accesorios ?? []).filter((a) => a.checked)
+  const accesoriosNuevosMarcados = (accesoriosNuevos ?? []).filter((a) => a.checked)
   const accesoriosRevisadosMarcados = (accesoriosRevisados ?? []).filter((a) => a.checked)
   const accesoriosDesinstaladosMarcados = (accesoriosDesinstalados ?? []).filter((a) => a.checked)
   const campoServicio = (key) => (value) => updateServicioField(key, value)
@@ -406,6 +591,9 @@ export function ServicioResumen({ checklistEditable = false, fotosEditable = fal
     const tecnico = tecnicosOpciones.find((t) => t.id === nuevoId) ?? null
     updateServicioField('tecnico_id', nuevoId || null, { immediate: true })
     patchServicioLocal({ tecnico })
+    // Se espera a que el cambio quede guardado: la función lee el técnico
+    // asignado directo de la base.
+    if (nuevoId) setTimeout(() => notificar(servicio.id, 'asignado'), 2500)
   }
 
   return (
@@ -436,11 +624,11 @@ export function ServicioResumen({ checklistEditable = false, fotosEditable = fal
             onChangeTipo={campoServicio('tipo_paquete')}
             onChangeOtro={campoServicio('tipo_paquete_otro')}
           />
-          {(servicio.tipo_servicio === 'revision' || servicio.tipo_servicio === 'reinstalacion') && (
+          {causaRevDe(servicio.tipo_servicio) && (
             <DatoSelect
-              label="Causa Rev"
+              label={causaRevDe(servicio.tipo_servicio).label}
               value={servicio.causa_rev}
-              options={CAUSAS_REV}
+              options={causaRevDe(servicio.tipo_servicio).opciones}
               editable={datosEditable}
               onChange={campoServicio('causa_rev')}
             />
@@ -459,7 +647,13 @@ export function ServicioResumen({ checklistEditable = false, fotosEditable = fal
 
       <div className="panel">
         <h2>Datos del cliente</h2>
-        <DatoCampo label="Cliente" value={servicio.cliente_nombre} editable={datosEditable} onChange={campoServicio('cliente_nombre')} />
+        <DatoCliente
+          value={servicio.cliente_nombre}
+          editable={datosEditable}
+          onChange={campoServicio('cliente_nombre')}
+          onCorreos={campoServicio('cliente_correos')}
+          correosVacios={sinCorreosDeCliente(servicio.cliente_correos)}
+        />
         <DatoCampo label="Teléfono" value={servicio.cliente_telefono} editable={datosEditable} onChange={campoServicio('cliente_telefono')} />
         {!esTecnico && (
           <DatoCorreos
@@ -489,17 +683,39 @@ export function ServicioResumen({ checklistEditable = false, fotosEditable = fal
           onChangeTipo={campoServicio('tipo_unidad')}
           onChangeOtra={campoServicio('tipo_unidad_otra')}
         />
-        <DatoCampo label="IMEI del GPS" value={servicio.imei_gps} editable={datosEditable} onChange={campoServicio('imei_gps')} />
+        {servicio.tipo_servicio === 'revision' &&
+          (datosEditable ? (
+            <div className="field">
+              <label className="casilla-correos">
+                <input
+                  type="checkbox"
+                  checked={!!servicio.cambio_modulo}
+                  onChange={(e) => campoServicio('cambio_modulo')(e.target.checked)}
+                />
+                Cambio de módulo
+              </label>
+            </div>
+          ) : (
+            servicio.cambio_modulo && <DatoRow label="Cambio de módulo" value="Sí" />
+          ))}
+        <DatoCampo label="IMEI del GPS" value={servicio.imei_gps} editable={datosEditable} onChange={campoServicio('imei_gps')} escanear />
         <DatoCampo label="SIM del GPS" value={servicio.sim_gps} editable={datosEditable} onChange={campoServicio('sim_gps')} />
-        {servicio.tipo_servicio === 'desinstalacion_instalacion' && (
+        {llevaImeiDesinstalar(servicio) && (
           <DatoCampo
             label="IMEI a desinstalar"
             value={servicio.imei_gps_desinstalacion}
             editable={datosEditable}
             onChange={campoServicio('imei_gps_desinstalacion')}
+            escanear
           />
         )}
-        <DatoSelect label="Modelo GPS" value={servicio.gps_tipo} options={MODELOS_GPS} editable={datosEditable} onChange={campoServicio('gps_tipo')} />
+        <DatoModeloGps
+          gpsTipo={servicio.gps_tipo}
+          gpsTipoOtro={servicio.gps_tipo_otro}
+          editable={datosEditable}
+          onChangeTipo={campoServicio('gps_tipo')}
+          onChangeOtro={campoServicio('gps_tipo_otro')}
+        />
         <DatoTecnico
           tecnicoId={servicio.tecnico_id}
           tecnicoNombre={servicio.tecnico?.nombre}
@@ -517,6 +733,12 @@ export function ServicioResumen({ checklistEditable = false, fotosEditable = fal
         <DatoRow label="Inicio del servicio" value={formatFecha(servicio.iniciado_en)} />
         <DatoRow label="Fin del servicio" value={formatFecha(servicio.finalizado_en)} />
       </div>
+
+      {/* También en servicios ya finalizados/aprobados: sirve para revisar
+          después si el GPS sigue reportando (cliente reporta falla, etc.). */}
+      {servicio.imei_gps && !accionesArriba && <VerificarEquipo servicio={servicio} escanear={false} />}
+      {!esTecnico && !accionesArriba && <LigaSeguimiento servicio={servicio} childData={childData} />}
+      {!accionesArriba && <HistorialUnidad servicioId={servicio.id} />}
 
       {checklistEditable ? (
         <ChecklistEditable />
@@ -580,8 +802,27 @@ export function ServicioResumen({ checklistEditable = false, fotosEditable = fal
           </div>
 
           <div className="panel">
+            <h2>Accesorios nuevos</h2>
+            {accesoriosNuevosMarcados.length === 0 && <p className="muted">Ninguno marcado.</p>}
+            {accesoriosNuevosMarcados.map((a) => (
+              <div className="checklist-item" key={a.id}>
+                <span aria-hidden style={{ width: 22, flexShrink: 0 }}>
+                  ✅
+                </span>
+                <label>{a.etiqueta || a.accesorio_key}</label>
+              </div>
+            ))}
+          </div>
+
+          <div className="panel">
             <h2>Otros datos</h2>
-            {OTROS_DATOS_GROUPS.map((group) => (
+            {OTROS_DATOS_GROUPS.filter(
+              // "Pruebas personal Truper": los técnicos no lo ven.
+              (g) =>
+                !g.soloTruper ||
+                (role !== 'tecnico' &&
+                  (tieneCorreosTruper(servicio.cliente_correos) || (childData.otros_datos ?? {}).pruebas_personal_truper)),
+            ).map((group) => (
               <div key={group.title} style={{ marginBottom: 14 }}>
                 {group.title !== 'Anomalías / Observaciones' && (
                   <h3 style={{ fontSize: '0.8rem', color: 'var(--muted)', margin: '0 0 4px', textTransform: 'uppercase', letterSpacing: '0.03em' }}>
@@ -612,25 +853,35 @@ export function ServicioResumen({ checklistEditable = false, fotosEditable = fal
         <div className="foto-grid">
           {(fotos ?? []).map((f) =>
             fotosEditable ? (
-              <FotoSlot key={f.id} servicioId={servicio.id} foto={f} onOpen={setFotoAbierta} />
+              <FotoSlot
+                key={f.id}
+                servicioId={servicio.id}
+                foto={f}
+                onOpen={setFotoAbierta}
+                onEliminarSlot={f.slot_tipo === 'extra' ? () => eliminarFotoExtra(f) : undefined}
+              />
             ) : (
               <FotoThumb key={f.id} foto={f} onOpen={setFotoAbierta} />
             ),
           )}
+          {fotosEditable && <AgregarFotoTile onAgregar={agregarFotoExtra} />}
         </div>
       </div>
 
       <div className="panel">
         <h2>Firma del técnico</h2>
         <FirmaImg path={servicio.firma_tecnico_storage_path} alt="Firma del técnico" />
-        <p className="text-sm muted">{servicio.firma_tecnico_nombre}</p>
+        {fotosEditable && <SubirFotoFirma servicioId={servicio.id} quien="tecnico" patchServicioLocal={patchServicioLocal} />}
+        {/* Mismo criterio que el PDF: manda el técnico asignado. */}
+        <p className="text-sm muted">{servicio.tecnico?.nombre || servicio.firma_tecnico_nombre}</p>
       </div>
 
-      {servicio.firma_cliente_storage_path && (
+      {(servicio.firma_cliente_storage_path || fotosEditable) && (
         <div className="panel">
           <h2>Firma del cliente</h2>
           <FirmaImg path={servicio.firma_cliente_storage_path} alt="Firma del cliente" />
           <p className="text-sm muted">{servicio.firma_cliente_nombre}</p>
+          {fotosEditable && <SubirFotoFirma servicioId={servicio.id} quien="cliente" patchServicioLocal={patchServicioLocal} />}
         </div>
       )}
 
